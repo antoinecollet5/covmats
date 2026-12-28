@@ -17,7 +17,7 @@ import numpy as np
 import scipy as sp
 from numpy.random import Generator, RandomState
 from scipy.sparse import csc_array, csr_array
-from scipy.sparse.linalg import LinearOperator, gmres
+from scipy.sparse.linalg import LinearOperator, cg, gmres
 from scipy.spatial.distance import cdist
 
 from covmats._helpers import (
@@ -31,6 +31,8 @@ from covmats._toeplitz import (
     toeplitz_product_from_spectrum,
 )
 from covmats._types import ArrayLike, NDArrayFloat, NDArrayInt
+
+logger = logging.getLogger(__name__)
 
 
 class CallBack:
@@ -75,6 +77,7 @@ class CovarianceMatrix(_PickleSafeLinearOperator, sp.stats.Covariance, abc.ABC):
         - :py:class:`CovViaSparseCholesky`
         - :py:class:`CovViaPrecisionCholesky`
         - :py:class:`CovViaSparsePrecisionCholesky`
+        - :py:class:`CovViaSPDE`
         - :py:class:`CovViaEigenFactorization`
         - :py:class:`CovViaEnsemble`
 
@@ -685,6 +688,9 @@ class CovViaDiagonal(CovarianceMatrix):
         self._rank: int = self.n_pts
         # Update the log pseudo determinant
         self._log_pdet = np.sum(np.log(self.D), axis=-1)
+        # Drop values cached from a previous diagonal (they would be stale).
+        for name in ("invD", "sqrtD", "sqrtinvD"):
+            self.__dict__.pop(name, None)
 
     @cached_property
     def invD(self) -> NDArrayFloat:
@@ -846,8 +852,6 @@ class CovViaCholesky(CovarianceMatrix):
         super().__init__()
         if covariance is not None:
             self._covariance = self._validate_dense_matrix(covariance, "covariance")
-        else:
-            self._covariance = None
 
     @property
     def L(self) -> NDArrayFloat:
@@ -860,6 +864,8 @@ class CovViaCholesky(CovarianceMatrix):
         self._L = self._validate_dense_lower_triangle(
             self._validate_dense_matrix(L, "L"), "L"
         )
+        # The dense matrix given at creation (if any) belongs to the previous factor
+        self._covariance: Optional[NDArrayFloat] = None
         self._log_pdet = 2 * np.log(np.diag(self._L)).sum(axis=-1)
         self.n_pts = np.shape(self.L)[0]
         self._subspace_size = self.n_pts
@@ -991,8 +997,9 @@ class CovViaSparseCholesky(CovarianceMatrix):
         """
         self.scf = scf
         if sparse_covariance is not None:
-            self._validate_sparse_matrix(sparse_covariance, name="sparse_covariance")
-        self._sparse_covariance: Optional[sp.sparse.sparray] = sparse_covariance
+            self._sparse_covariance = self._validate_sparse_matrix(
+                sparse_covariance, name="sparse_covariance"
+            )
         super().__init__()
 
     @property
@@ -1002,6 +1009,8 @@ class CovViaSparseCholesky(CovarianceMatrix):
     @scf.setter
     def scf(self, scf: SparseCholeskyFactor) -> None:
         self._scf = scf
+        # The matrix given at creation (if any) belongs to the previous factor
+        self._sparse_covariance: Optional[sp.sparse.sparray] = None
         self._n_pts = self._scf.L.shape[0]
         self._log_pdet = self._scf.log_pdet
         self._subspace_size = self.n_pts
@@ -1047,12 +1056,8 @@ class CovViaSparseCholesky(CovarianceMatrix):
         """
         Perform the adjoint of the colorizing transformation.
 
-        Requires `SparseCholeskyFactor.colorize_adjoint` (the transpose of
-        the sparse ``L D^{1/2}`` colorizer, accounting for the fill-reducing
-        permutation `P`), which is not implemented yet in
-        ``covmats._sparse_helpers``. See
-        :py:meth:`CovViaCholesky._colorize_adjoint` for the dense equivalent
-        (``y @ L``) that this should mirror once `scf` exposes it.
+        See :py:meth:`SparseCholeskyFactor.colorize_adjoint`, and
+        :py:meth:`CovViaCholesky._colorize_adjoint` for the dense equivalent.
         """
         if not hasattr(self.scf, "colorize_adjoint"):
             raise NotImplementedError(
@@ -1155,11 +1160,7 @@ class CovViaPrecisionCholesky(CovarianceMatrix):
         self.L = np.asarray(L)
         super().__init__()
         if precision is not None:
-            self._precision: Optional[NDArrayFloat] = self._validate_dense_matrix(
-                precision, "precision"
-            )
-        else:
-            self._precision = None
+            self._precision = self._validate_dense_matrix(precision, "precision")
         self._block_size = block_size
 
     @property
@@ -1173,6 +1174,8 @@ class CovViaPrecisionCholesky(CovarianceMatrix):
         self._L = self._validate_dense_lower_triangle(
             self._validate_dense_matrix(L, "L"), "L"
         )
+        # The dense matrix given at creation (if any) belongs to the previous factor
+        self._precision: Optional[NDArrayFloat] = None
         self._log_pdet = -2 * np.log(np.diag(self.L)).sum(axis=-1)
         self.n_pts = np.shape(self.L)[0]
         self._subspace_size = self.n_pts
@@ -1234,7 +1237,8 @@ class CovViaPrecisionCholesky(CovarianceMatrix):
         """Solve Ax = b, with A, the current covariance matrix instance."""
         if self._precision is not None:
             return self._precision @ b
-        return self.L @ (self.L.T) @ b
+        # Parentheses matter: O(n^2) instead of O(n^3) when forming L @ L.T first
+        return self.L @ (self.L.T @ b)
 
     def get_diagonal(self) -> NDArrayFloat:
         r"""
@@ -1316,7 +1320,6 @@ class CovViaSparsePrecisionCholesky(CovarianceMatrix):
             self._sparse_precision = self._validate_sparse_matrix(
                 sparse_precision, "sparse_precision"
             )
-        self._sparse_precision: Optional[sp.sparse.sparray] = sparse_precision
         super().__init__()
 
     @property
@@ -1326,6 +1329,8 @@ class CovViaSparsePrecisionCholesky(CovarianceMatrix):
     @scf.setter
     def scf(self, scf: SparseCholeskyFactor) -> None:
         self._scf = scf
+        # The matrix given at creation (if any) belongs to the previous factor
+        self._sparse_precision: Optional[sp.sparse.sparray] = None
         self._n_pts = self._scf.L.shape[0]
         self._log_pdet = -self._scf.log_pdet
         self._subspace_size = self.n_pts
@@ -1359,11 +1364,9 @@ class CovViaSparsePrecisionCholesky(CovarianceMatrix):
         """
         Perform the adjoint of the colorizing transformation.
 
-        Requires `SparseCholeskyFactor.colorize_inv_adjoint` (the transpose
-        of `scf.colorize_inv`), which is not implemented yet in
-        ``covmats._sparse_helpers``. See
+        See :py:meth:`SparseCholeskyFactor.colorize_inv_adjoint`, and
         :py:meth:`CovViaPrecisionCholesky._colorize_adjoint` for the dense
-        equivalent that this should mirror once `scf` exposes it.
+        equivalent.
         """
         return self.scf.colorize_inv_adjoint(y)
 
@@ -1371,7 +1374,8 @@ class CovViaSparsePrecisionCholesky(CovarianceMatrix):
         """Return x = A^{-1} b."""
         if self._sparse_precision is not None:
             return self._sparse_precision.dot(b)
-        return self.scf.mat @ b
+        # Two sparse products, `scf.mat` would form L @ D @ L.T at each call
+        return self.scf @ b
 
     def get_diagonal(self) -> NDArrayFloat:
         """
@@ -1495,13 +1499,17 @@ class CovViaEigenFactorization(CovarianceMatrix):
     @eig_vals.setter
     def eig_vals(self, value: NDArrayFloat) -> None:
         """Return the Eigen values."""
-        self._w = np.reshape(value, (-1, 1))
-        self._sqrt_w = np.sqrt(self._w)
-        self._inv_w = 1.0 / self._w
-        self._inv_sqrt_w = 1.0 / (self._sqrt_w)
-        self._log_pdet = np.sum(np.log(self._w), axis=0).item()
+        self._w = np.reshape(np.asarray(value, dtype=np.float64), (-1, 1))
+        # Singular matrices are supported: the (inverse) square roots and the inverse
+        # of the non-positive eigenvalues are taken as zeros (pseudo-inverse).
+        positive = self._w > 0.0
+        self._sqrt_w = np.sqrt(np.where(positive, self._w, 0.0))
+        self._inv_w = np.zeros_like(self._w)
+        self._inv_w[positive] = 1.0 / self._w[positive]
+        self._inv_sqrt_w = np.sqrt(self._inv_w)
+        self._log_pdet = np.sum(np.log(self._w[positive])).item()
         self._subspace_size = np.size(self._w)
-        self._rank = self._subspace_size
+        self._rank = int(np.count_nonzero(positive))
 
     @property
     def eig_vects(self) -> NDArrayFloat:
@@ -1517,7 +1525,7 @@ class CovViaEigenFactorization(CovarianceMatrix):
         """
         Return the diagonal entries of the matrix (variances).
         """
-        return np.sum(((self._v.T * np.sqrt(self._w)) ** 2), axis=0)
+        return np.square(self._v) @ self._w[:, 0]
 
     def _todense(self) -> NDArrayFloat:
         return np.dot(self._v, np.multiply(self._w, self._v.T))
@@ -1576,24 +1584,16 @@ class CovViaEigenFactorization(CovarianceMatrix):
         Parameters
         ----------
         b: NDArrayFloat
-            Column vector with shape ($N_{\mathrm{s}}$, 1) or ensemble matrix with
+            Vector with shape ($N_{\mathrm{s}}$,) or ensemble matrix with
             shape ($N_{\mathrm{s}}$, $N_e$).
 
         Returns
         -------
         NDAarrayFloat
-            Column vector with shape ($N_{\mathrm{s}}$, 1) or ensemble matrix with
-            shape ($N_{\mathrm{s}}$, $N_e$).
+            Array with the same shape as `b`.
         """
-        # np.dot(invZs.T, invZs)
-        # Note: x must be a column vector of a matrix with size (Ns, Ne)
-        ne = 1  # case of a column vector
-        if b.ndim > 1:
-            ne = b.shape[1]
-        return np.dot(
-            self._v,
-            np.multiply(1.0 / self._w, np.dot(self._v.T, b.reshape(-1, ne))),
-        )
+        x = self._v @ (self._inv_w * (self._v.T @ np.reshape(b, (self.n_pts, -1))))
+        return x.reshape(np.shape(b))
 
     def get_sparse_LLT_factor(self) -> csc_array:
         """
@@ -1605,7 +1605,7 @@ class CovViaEigenFactorization(CovarianceMatrix):
             L = U * V^{T/2}.
         """
         # 1) Convert U sqrt(V) to a sparse format
-        _coo = sp.sparse.coo_array(self._v * np.sqrt(self._w).T)
+        _coo = sp.sparse.coo_array(self._v * self._sqrt_w.T)
         # 2) Resize -> we now have a square matrix and indices are preserved
         #    (no intermediate lil format: it is slow to build and to resize)
         return sp.sparse.coo_array(
@@ -1616,7 +1616,7 @@ class CovViaEigenFactorization(CovarianceMatrix):
     def precision(self) -> sp.sparse.sparray:
         return np.dot(
             self._v,
-            np.multiply(1.0 / self._w, self._v.T),
+            np.multiply(self._inv_w, self._v.T),
         )
 
 
@@ -1756,6 +1756,11 @@ class CovViaEnsemble(CovarianceMatrix):
 
     @ensemble.setter
     def ensemble(self, value: NDArrayFloat) -> None:
+        if np.ndim(value) != 2 or np.shape(value)[0] < 2:
+            raise ValueError(
+                "`ensemble` must have shape (n_ens, n_pts) with at least 2 members, "
+                f"got shape {np.shape(value)}!"
+            )
         self._ensemble = value
         # Drop values cached from a previous ensemble (they would be stale).
         self.__dict__.pop("anomalies", None)
@@ -1878,7 +1883,9 @@ class CovViaEnsemble(CovarianceMatrix):
         return (self._v * self._inv_w[None, :]) @ self._v.T
 
 
-def _scale_points(pts: NDArrayFloat, len_scale: NDArrayFloat) -> NDArrayFloat:
+def _scale_points(
+    pts: NDArrayFloat, len_scale: Union[float, NDArrayFloat]
+) -> NDArrayFloat:
     """Divide the coordinates (Npts, Ndim) by a scalar or per-dimension length."""
     pts = np.asarray(pts, dtype=np.float64)
     ls = np.broadcast_to(np.asarray(len_scale, dtype=np.float64), (pts.shape[1],))
@@ -1886,7 +1893,7 @@ def _scale_points(pts: NDArrayFloat, len_scale: NDArrayFloat) -> NDArrayFloat:
 
 
 def _generate_dense_matrix_from_kernel(
-    pts: NDArrayFloat, kernel: Callable, len_scale: NDArrayFloat
+    pts: NDArrayFloat, kernel: Callable, len_scale: Union[float, NDArrayFloat]
 ) -> NDArrayFloat:
     """
     Generate the dense kernel matrix :math:`K_{ij} = k(\\lVert x_i - x_j \\rVert)`.
@@ -1903,7 +1910,7 @@ def _generate_dense_matrix_from_kernel(
     kernel : Callable
         Covariance kernel. It must accept an array of (scaled) distances and
         return the associated covariance values.
-    len_scale: NDArrayFloat
+    len_scale: Union[float, NDArrayFloat]
         Correlation length(s) used to scale the points coordinates before
         evaluating the kernel. Either a scalar (isotropic) or a vector with
         one length per dimension (anisotropic).
@@ -1966,6 +1973,7 @@ class CovKernelAsLinop(_PickleSafeLinearOperator, abc.ABC):
         "_nugget",
         "_len_scale",
         "_preconditioner",
+        "_preconditioner_type",
         "count",
         "dtype",
         "solvematvecs",
@@ -1975,10 +1983,11 @@ class CovKernelAsLinop(_PickleSafeLinearOperator, abc.ABC):
         self,
         pts: NDArrayFloat,
         kernel: Callable,
-        len_scale: NDArrayFloat,
+        len_scale: Union[float, NDArrayFloat],
         nugget: float = 0.0,
-        k: int = 100,
+        k: Optional[int] = None,
         is_use_preconditioner: bool = False,
+        preconditioner: str = "vecchia",
     ) -> None:
         r"""
         Initialize the instance.
@@ -1992,7 +2001,7 @@ class CovKernelAsLinop(_PickleSafeLinearOperator, abc.ABC):
             Covariance kernel. It must accept an array of (scaled) distances
             and return the associated covariance values, e.g. an exponential
             or Matérn kernel.
-        len_scale : NDArrayFloat
+        len_scale : Union[float, NDArrayFloat]
             Correlation length(s) used to scale the points coordinates before
             evaluating the kernel. Either a scalar (isotropic) or a vector
             with one length per dimension (anisotropic).
@@ -2001,23 +2010,34 @@ class CovKernelAsLinop(_PickleSafeLinearOperator, abc.ABC):
             the kernel) added to the diagonal of the covariance matrix,
             :math:`\mathbf{C} = \mathbf{K} + \tau^2 \mathbf{I}`. It improves the
             conditioning. By default 0.0 (no nugget).
-        k : int, optional
-            Number of local centers used to build the preconditioner when
-            `is_use_preconditioner` is True, by default 100.
+        k : Optional[int], optional
+            Number of neighbors used to build the preconditioner when
+            `is_use_preconditioner` is True. Larger values are more expensive but
+            result in fewer iterations. By default 30 for "vecchia" and 100 for
+            "local" (or the number of points if it is lower).
         is_use_preconditioner : bool, optional
             Whether to build a sparse preconditioner at instance creation and
             use it when solving :math:`\mathbf{Ax} = \mathbf{b}` systems with
             :py:meth:`CovKernelAsLinop.solve`. By default False.
+        preconditioner : {"vecchia", "local"}, optional
+            Type of preconditioner. "vecchia" (default) is a symmetric positive definite
+            approximation of the inverse, used with the conjugate gradient. "local" is
+            the former one: cheaper to build, but not symmetric. It is used
+            with GMRES, and needs far more iterations or may even not converge,
+            especially with smooth kernels.
         """
         nugget = float(nugget)
         if not np.isfinite(nugget) or nugget < 0.0:
             raise ValueError(
                 f"`nugget` is a variance: it must be finite and >= 0 (got {nugget})!"
             )
+        pts = np.asarray(pts)
+        if pts.ndim != 2:
+            raise ValueError(f"`pts` must have shape (Npts, Ndim), got {pts.shape}!")
         self._kernel: Callable = kernel
         self._pts: NDArrayFloat = pts
         self._nugget: float = nugget
-        self._len_scale: NDArrayFloat = len_scale
+        self._len_scale: Union[float, NDArrayFloat] = len_scale
         # counters
         self.count: int = 0
         self.solvematvecs: int = 0
@@ -2025,13 +2045,27 @@ class CovKernelAsLinop(_PickleSafeLinearOperator, abc.ABC):
         super().__init__(shape=(self.n_pts, self.n_pts), dtype="d")
         self.dtype = np.dtype("d")  # float64 for LinearOperator
 
+        if preconditioner not in ("vecchia", "local"):
+            raise ValueError(
+                "`preconditioner` must be 'vecchia' or 'local', "
+                f"got {preconditioner!r}!"
+            )
+        self._preconditioner_type: str = preconditioner
+        # "local": approximate inverse, "vecchia": factor G of it (G^T G)
+        self._preconditioner: Optional[csr_array] = None
         if is_use_preconditioner:
+            is_vecchia = preconditioner == "vecchia"
+            if k is None:
+                k = min(30 if is_vecchia else 100, self.n_pts)
+            build = (
+                _build_vecchia_preconditioner
+                if is_vecchia
+                else _build_kernel_preconditioner
+            )
             # The kernel expects scaled distances, as in `todense`/FFT matvec.
-            self._preconditioner: Optional[csr_array] = _build_kernel_preconditioner(
+            self._preconditioner = build(
                 _scale_points(pts, len_scale), kernel, k=k, nugget=nugget
             )
-        else:
-            self._preconditioner = None
 
     @property
     def n_pts(self) -> int:
@@ -2104,9 +2138,44 @@ class CovKernelAsLinop(_PickleSafeLinearOperator, abc.ABC):
             y = y + self._nugget * x
         return y
 
+    def _kernel_matmat(self, X: NDArrayFloat) -> NDArrayFloat:
+        r"""
+        Return :math:`\mathbf{K}\mathbf{X}` with X (n, m), **without** the nugget.
+
+        By default, :py:meth:`CovKernelAsLinop._kernel_matvec` is applied to each
+        column. Overriding it is optional, and only useful if several vectors can be
+        multiplied faster at once.
+        """
+        if type(self)._kernel_matvec is CovKernelAsLinop._kernel_matvec:
+            return self._dense_kernel_matrix @ X
+        out = np.empty((self.n_pts, X.shape[1]))
+        for j in range(X.shape[1]):
+            out[:, j] = np.ravel(self._kernel_matvec(X[:, j]))
+        return out
+
+    def _matmat(self, X: NDArrayFloat) -> NDArrayFloat:
+        """Return the covariance matrix :math:`(K + \\tau^2 I)` times the matrix X."""
+        self.count += X.shape[1]
+        Y = self._kernel_matmat(X)
+        if self._nugget != 0.0:
+            Y = Y + self._nugget * X
+        return Y
+
+    def _rmatvec(self, x: NDArrayFloat) -> NDArrayFloat:
+        """Return A.T @ x (A is symmetric)."""
+        return self._matvec(x)
+
+    def _rmatmat(self, X: NDArrayFloat) -> NDArrayFloat:
+        """Return A.T @ X (A is symmetric)."""
+        return self._matmat(X)
+
     def get_diagonal(self) -> NDArrayFloat:
         """Return the diagonal entries of the matrix (variances + nugget)."""
         return self._kernel(np.zeros(self.n_pts)) + self._nugget
+
+    def get_trace(self) -> float:
+        """Return the trace of the covariance matrix (sum of diagonal elements)."""
+        return np.sum(self.get_diagonal()).item()
 
     def reset_comptors(self) -> None:
         """Reset the internal call counters (`count` and `solvematvecs`) to zero."""
@@ -2114,18 +2183,26 @@ class CovKernelAsLinop(_PickleSafeLinearOperator, abc.ABC):
         self.solvematvecs = 0
 
     def itercount(self) -> int:
-        """Return the cumulated number of GMRES matrix-vector products performed."""
+        """Return the cumulated number of CG/GMRES iterations performed by `solve`."""
         return self.solvematvecs
 
     def solve(
-        self, b: NDArrayFloat, rtol: float = 1e-12, maxiter: int = 1000
+        self,
+        b: NDArrayFloat,
+        rtol: float = 1e-12,
+        maxiter: int = 1000,
+        solver: str = "auto",
     ) -> NDArrayFloat:
         """
         Solve Ax = b, with A, the current covariance matrix instance.
 
         Notes
         -----
-        It relies on GMRES and matrix-vector multiplications (column by column).
+        It only relies on matrix-vector multiplications (column by column). The matrix
+        being symmetric positive definite, the conjugate gradient (CG) is the method
+        of choice: it does not stagnate, unlike GMRES which is restarted every 20
+        iterations. However, CG requires a symmetric preconditioner, which is not the
+        case of the "local" one: GMRES is used with it.
 
         Parameters
         ----------
@@ -2133,9 +2210,13 @@ class CovKernelAsLinop(_PickleSafeLinearOperator, abc.ABC):
             Array with shape (n,), (n, 1) or (n, ne), ne being the number of
             vectors (columns). `x` will have the same shape as b.
         rtol : float, optional
-            Relative tolerance for the convergence of GMRES, by default 1e-12
+            Relative tolerance on the residual norm, by default 1e-12
         maxiter : int, optional
-            Maximum number of GMRES iterations, by default 1000
+            Maximum number of iterations, by default 1000
+        solver : {"auto", "cg", "gmres"}, optional
+            Iterative method. "auto" (default) selects "gmres" if the instance has a
+            "local" preconditioner and "cg" otherwise. "cg" ignores the "local"
+            preconditioner.
 
         Returns
         -------
@@ -2143,6 +2224,25 @@ class CovKernelAsLinop(_PickleSafeLinearOperator, abc.ABC):
             The x array with same shape as b.
 
         """
+        if solver not in ("auto", "cg", "gmres"):
+            raise ValueError(
+                f"`solver` must be 'auto', 'cg' or 'gmres', got {solver!r}!"
+            )
+        M: Optional[Union[csr_array, LinearOperator]] = self._preconditioner
+        if M is not None and self._preconditioner_type == "vecchia":
+            G, Gt = M, csr_array(M.T)
+            M = LinearOperator(
+                shape=self.shape,
+                matvec=lambda r: Gt @ (G @ r),  # ty: ignore[unknown-argument]
+                dtype=np.float64,
+            )
+        elif M is not None:
+            if solver == "auto":
+                solver = "gmres"
+            if solver == "cg":
+                M = None  # not symmetric
+        if solver == "auto":
+            solver = "cg"
 
         # make sure to have a 2d float array (an integer `b` would truncate `x`)
         _b = np.reshape(np.asarray(b, dtype=np.float64), (self.n_pts, -1))
@@ -2150,25 +2250,36 @@ class CovKernelAsLinop(_PickleSafeLinearOperator, abc.ABC):
         nv = np.shape(_b)[1]
         x = np.zeros_like(_b)
 
-        # GMRES only handles one right-hand side at a time
+        # CG and GMRES only handle one right-hand side at a time
         for i in range(nv):
             # fresh counter per right-hand side, otherwise the iterations of the
             # previous columns are counted again (quadratic over-counting).
             residual = CallBack()
-            x[:, i], info = gmres(
-                self,
-                b=_b[:, i],
-                rtol=rtol,
-                maxiter=maxiter,
-                callback=residual,
-                callback_type="legacy",
-                M=self._preconditioner,
-                atol=0.0,
-            )
+            if solver == "cg":
+                x[:, i], info = cg(
+                    self,
+                    b=_b[:, i],
+                    rtol=rtol,
+                    maxiter=maxiter,
+                    callback=residual,
+                    M=M,
+                    atol=0.0,
+                )
+            else:
+                x[:, i], info = gmres(
+                    self,
+                    b=_b[:, i],
+                    rtol=rtol,
+                    maxiter=maxiter,
+                    callback=residual,
+                    callback_type="legacy",
+                    M=M,
+                    atol=0.0,
+                )
             self.solvematvecs += residual.itercount
             if info != 0:
                 warnings.warn(
-                    f"GMRES did not converge for column {i} (info={info}).",
+                    f"{solver.upper()} did not converge for column {i} (info={info}).",
                     RuntimeWarning,
                     stacklevel=2,
                 )
@@ -2246,11 +2357,20 @@ def _build_kernel_preconditioner(
     # Find the nearest neighbors of all the points
     start = time()
     _dist, ind = tree.query(pts, k=k)
+    ind = np.reshape(ind, (nb_pts, k))  # scipy drops the last axis for k = 1
+    # The i-th row must start with the point i itself. It is not guaranteed when several
+    # points share the same coordinates (null distances are returned in any order, and
+    # i may even be missing if there are more than k duplicates).
+    is_self = ind == np.arange(nb_pts)[:, None]
+    pos = np.where(is_self.any(axis=1), is_self.argmax(axis=1), 0)
+    ind[np.arange(nb_pts), pos] = ind[:, 0]
+    ind[:, 0] = np.arange(nb_pts)
     end = time()
 
     if logger is not None:
         logger.info(f"Nearest neighbor computation time = {end - start}")
 
+    n_singular: int = 0
     y = np.zeros(k, dtype="d")
     y[0] = 1.0
 
@@ -2266,8 +2386,23 @@ def _build_kernel_preconditioner(
         Q = kernel(cdist(pts[ind[i, :], :], pts[ind[i, :], :]))
         if nugget != 0.0:
             Q[np.diag_indices(k)] += nugget
+        diag0 = Q[0, 0]
         c, info = potrf(Q, lower=True, overwrite_a=True, clean=False)
-        nu[i], info = potrs(c, y, lower=True)
+        if info == 0:
+            nu[i], info = potrs(c, y, lower=True)
+        if info != 0:
+            # Singular local matrix: fall back to the Jacobi preconditioner
+            nu[i] = y / diag0
+            n_singular += 1
+
+    if n_singular != 0:
+        warnings.warn(
+            f"{n_singular} of the {nb_pts} local covariance matrices are not "
+            "numerically positive definite (duplicated points or very smooth kernel): "
+            "the preconditioner is degraded. Use a (larger) nugget.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
 
     end = time()
 
@@ -2280,6 +2415,163 @@ def _build_kernel_preconditioner(
 
     data = np.copy(np.reshape(nu, nb_pts * k, order="F").transpose())
     return csr_array((data, ij.transpose()), shape=(nb_pts, nb_pts), dtype="d")
+
+
+def _find_previous_neighbors(pts: NDArrayFloat, k: int) -> NDArrayInt:
+    """
+    Return the k nearest neighbors of each point **among the ones that precede it**.
+
+    Parameters
+    ----------
+    pts : NDArrayFloat
+        Coordinates with shape (n, d), in random order.
+    k : int
+        Number of neighbors.
+
+    Returns
+    -------
+    NDArrayInt
+        Indices with shape (n - k, k), for the points k to n - 1. The points 0 to k - 1
+        do not have enough predecessors.
+    """
+    n = pts.shape[0]
+    out = np.empty((n - k, k), dtype=np.int64)
+    if k == 0:
+        return out
+    start = k
+    while start < n:
+        # At least half of the points of the tree precede any point of [start, stop)
+        stop = min(n, 2 * start)
+        tree = sp.spatial.cKDTree(pts[:stop])
+        for first in range(start, stop, 2**14):
+            todo = np.arange(first, min(first + 2**14, stop))
+            m = min(3 * k + 1, stop)
+            while todo.size != 0:
+                _, ind = tree.query(pts[todo], k=m)
+                ind = np.reshape(ind, (todo.size, m))
+                is_previous = ind < todo[:, None]
+                found = np.count_nonzero(is_previous, axis=1) >= k
+                # Stable sort: the previous points first, by increasing distance
+                rank = np.argsort(~is_previous[found], axis=1, kind="stable")[:, :k]
+                out[todo[found] - k] = np.take_along_axis(ind[found], rank, axis=1)
+                todo = todo[~found]
+                m = min(2 * m, stop)
+        start = stop
+    return out
+
+
+def _last_rows_of_inverse_cholesky(C: NDArrayFloat) -> Tuple[NDArrayFloat, int]:
+    r"""
+    Return the last row of :math:`L^{-1}` with :math:`C = L L^T`, for each matrix.
+
+    Parameters
+    ----------
+    C : NDArrayFloat
+        Covariance matrices with shape (b, m, m).
+
+    Returns
+    -------
+    Tuple[NDArrayFloat, int]
+        The rows, with shape (b, m), and the number of matrices which are not positive
+        definite, even with a small shift, and for which only the variance was used.
+    """
+    n_failed = 0
+    m = C.shape[1]
+    try:
+        L = np.linalg.cholesky(C)
+    except np.linalg.LinAlgError:
+        # At least one is numerically singular (duplicated points, smooth kernel...):
+        # shift its diagonal as little as possible.
+        L = np.zeros_like(C)
+        for b in range(C.shape[0]):
+            scale = np.max(np.diag(C[b]))
+            for shift in (0.0, 1e-14, 1e-12, 1e-10, 1e-8, 1e-6):
+                try:
+                    L[b] = np.linalg.cholesky(C[b] + shift * scale * np.eye(m))
+                    break
+                except np.linalg.LinAlgError:
+                    continue
+            else:
+                L[b] = np.diag(np.sqrt(np.abs(np.diag(C[b]))))
+                n_failed += 1
+    rhs = np.zeros((C.shape[0], m, 1))
+    rhs[:, -1] = 1.0
+    return np.linalg.solve(L.transpose(0, 2, 1), rhs)[:, :, 0], n_failed
+
+
+def _build_vecchia_preconditioner(
+    pts: NDArrayFloat, kernel: Callable, k: int = 100, nugget: float = 0.0
+) -> csr_array:
+    r"""
+    Return the sparse factor :math:`G` of the Vecchia approximation of the precision.
+
+    The points being sorted, each one is only conditioned on its `k - 1` nearest
+    predecessors :cite:p:`vecchiaEstimationModelIdentification1988`, instead of all of
+    them. It gives :math:`\mathbf{C}^{-1} \approx \mathbf{G}^T \mathbf{G}`, which is
+    symmetric positive definite by construction, and hence suitable for the conjugate
+    gradient, contrary to :py:func:`_build_kernel_preconditioner`.
+
+    Parameters
+    ----------
+    pts : NDArrayFloat
+        Coordinates of the points (scaled by the correlation lengths), shape (n, d).
+    kernel : Callable
+        Covariance kernel.
+    k : int, optional
+        Number of entries per row of :math:`G`, by default 100.
+    nugget : float, optional
+        Variance added to the diagonal, by default 0.0.
+
+    Returns
+    -------
+    csr_array
+        Sparse matrix :math:`G` with shape (n, n).
+    """
+    n, d = pts.shape
+    if n < k:
+        raise ValueError(
+            f"k ({k}) must be lower or equal to the number of points ({n})!"
+        )
+    # With a random order, the predecessors of a point are spread over the domain, which
+    # is far better than the natural order. The seed is fixed for reproducibility.
+    order = np.random.default_rng(0).permutation(n)
+    pts = pts[order]
+    neighbors = _find_previous_neighbors(pts, k - 1)
+
+    def get_rows(ind: NDArrayInt) -> Tuple[NDArrayFloat, int]:
+        x = pts[ind]
+        diff = x[:, :, None, :] - x[:, None, :, :]
+        dist = np.sqrt(np.einsum("bijd,bijd->bij", diff, diff))
+        m = ind.shape[1]
+        C = np.reshape(kernel(dist.reshape(-1, m)), dist.shape).astype(np.float64)
+        C[:, np.arange(m), np.arange(m)] += nugget
+        return _last_rows_of_inverse_cholesky(C)
+
+    # The last index of each row is the point itself
+    batches = [np.arange(i + 1)[None, :] for i in range(k - 1)]
+    all_rows = np.hstack([neighbors, np.arange(k - 1, n)[:, None]])
+    size = max(1, 2**21 // (k * k * d))
+    batches += [all_rows[i : i + size] for i in range(0, all_rows.shape[0], size)]  # ty: ignore[unsupported-operator]
+
+    data, n_failed = [], 0
+    for ind in batches:
+        values, failed = get_rows(ind)
+        data.append(values.ravel())
+        n_failed += failed
+    if n_failed != 0:
+        warnings.warn(
+            f"{n_failed} of the {n} local covariance matrices are not positive "
+            "definite: the preconditioner is degraded. Check the kernel.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+    lengths = np.minimum(np.arange(1, n + 1), k)
+    indptr = np.concatenate([[0], np.cumsum(lengths)])
+    # Back to the original numbering of the points (the order of the rows is irrelevant)
+    indices = order[np.concatenate([ind.ravel() for ind in batches])]
+    G = csr_array((np.concatenate(data), indices, indptr), shape=(n, n))
+    G.sort_indices()
+    return G
 
 
 class CovKernelAsLinopViaFFT(CovKernelAsLinop):
@@ -2304,10 +2596,11 @@ class CovKernelAsLinopViaFFT(CovKernelAsLinop):
         kernel,
         mesh_dim: Union[float, NDArrayFloat, Sequence[float]],
         domain_shape: Union[int, NDArrayInt, Sequence[int]],
-        len_scale: NDArrayFloat,
+        len_scale: Union[float, NDArrayFloat],
         nugget: float = 0.0,
-        k: int = 100,
+        k: Optional[int] = None,
         is_use_preconditioner: bool = False,
+        preconditioner: str = "vecchia",
     ) -> None:
         """
         Initialize the instance.
@@ -2324,7 +2617,7 @@ class CovKernelAsLinopViaFFT(CovKernelAsLinop):
         domain_shape : Union[int, NDArrayInt, Sequence[int]]
             Shape of the regular grid (number of grid cells along each axis).
             Supports 1D, 2D and 3D grids.
-        len_scale : NDArrayFloat
+        len_scale : Union[float, NDArrayFloat]
             Correlation length(s) used to scale the points coordinates before
             evaluating the kernel. Either a scalar (isotropic) or a vector
             with one length per dimension (anisotropic).
@@ -2333,13 +2626,19 @@ class CovKernelAsLinopViaFFT(CovKernelAsLinop):
             the kernel) added to the diagonal of the covariance matrix,
             :math:`\\mathbf{C} = \\mathbf{K} + \\tau^2 \\mathbf{I}`. It improves the
             conditioning. By default 0.0 (no nugget).
-        k : int, optional
-            Number of local centers in the preconditioner. Controls the sparity of
-            the preconditioner. It should be inferior to the number of points.
-            By default 100.
+        k : Optional[int], optional
+            Number of neighbors used to build the preconditioner. It must not exceed the
+            number of points. By default 30 for "vecchia" and 100 for "local" (or the
+            number of points if it is lower).
         is_use_preconditioner: bool
             Whether to build the preconditioner at instance creation and use it to
             solve Ax = b systems. The default is False.
+        preconditioner : {"vecchia", "local"}, optional
+            Type of preconditioner. "vecchia" (default) is a symmetric positive definite
+            approximation of the inverse, used with the conjugate gradient. "local" is
+            the former one: cheaper to build, but not symmetric. It is used
+            with GMRES, and needs far more iterations or may even not converge,
+            especially with smooth kernels.
         """
         self.param_shape: NDArrayInt = np.array(domain_shape, dtype=np.int64)
         # Coordinates of the points in the grid with shape (Npts, Ndim)
@@ -2355,6 +2654,7 @@ class CovKernelAsLinopViaFFT(CovKernelAsLinop):
             nugget=nugget,
             k=k,
             is_use_preconditioner=is_use_preconditioner,
+            preconditioner=preconditioner,
         )
 
     def _kernel_matvec(self, x: NDArrayFloat) -> NDArrayFloat:
@@ -2398,7 +2698,7 @@ def get_linop_eigen_factorization(
     Tuple[NDArrayFloat, NDArrayFloat]
         Eigen values and eigen vectors.
     """
-    logging.info("Eigen factorization of linear operator")
+    logger.info("Eigen factorization of linear operator")
 
     # twopass = False if not 'twopass' in self.params else self.params['twopass']
     start = time()
@@ -2415,18 +2715,17 @@ def get_linop_eigen_factorization(
     eig_vals = eig_vals.reshape(-1, 1)  # make a column vector
     eig_vects = eig_vects[:, ::-1]
 
-    logging.info(
-        "- time for eigenfactorization with k = %d is %g sec"
-        % (n_pc, round(time() - start))
+    logger.info(
+        "- time for eigenfactorization with k = %d is %g sec", n_pc, time() - start
     )
 
     if (eig_vals > 0).sum() < n_pc:
         n_pc = (eig_vals > 0).sum()
         eig_vals = eig_vals[:n_pc, :]
         eig_vects = eig_vects[:, :n_pc]
-        logging.warning("Warning: n_pc changed to %d for positive eigenvalues" % (n_pc))
+        logger.warning("Warning: n_pc changed to %d for positive eigenvalues", n_pc)
 
-    logging.info(
+    logger.info(
         f"- 1st eigv : {eig_vals[0]}, {n_pc}-th eigv : {eig_vals[-1]}, "
         f"ratio: {eig_vals[-1] / eig_vals[0]}"
     )

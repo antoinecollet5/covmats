@@ -3,6 +3,87 @@ Changelog
 ==============
 
 
+0.7.0 (2026-12-27)
+------------------
+
+New features
+~~~~~~~~~~~~
+
+* ENH: add `CovKernelAsLinopViaHMatrix`, a hierarchical matrix (H-matrix)
+  representation of kernel covariance matrices for any set of points, with
+  O(n log n) memory and matrix-vector products and an error controlled by `tol`.
+* ENH: add `CovViaSPDE`, the covariance of a field defined by
+  :math:`S K^{\alpha} x = w`, K being a sparse matrix. The precision matrix is neither
+  assembled nor factorized. The systems with K are solved with algebraic multigrid
+  (new optional dependency: `pip install covmats[amg]`) or sparse Cholesky. By default,
+  the method expected to be the fastest is selected from the sparsity pattern.
+* ENH: Vecchia preconditioner for `CovKernelAsLinop` and its subclasses. It is symmetric
+  positive definite, and used with the conjugate gradient.
+* ENH: `CovKernelAsLinop.get_trace`, required by `get_explained_var`.
+* ENH: `CovKernelAsLinop.solve` has a new `solver` argument ("auto", "cg", "gmres").
+* ENH: `CovKernelAsLinop._kernel_matmat` can be overridden to speed up the products
+  with several vectors (optional).
+
+Bug fixes
+~~~~~~~~~
+
+* FIX: `conditional_mean` and `conditional_simulate` silently returned wrong results
+  with `solver="direct"` when `obs_cov` was a (1, 1) `CovarianceMatrix`: its value was
+  added to all the entries of the system. The shape of `obs_cov` is now checked.
+* FIX: setting `CovViaDiagonal.D` did not update `invD`, `sqrtD` and `sqrtinvD`: `solve`,
+  `whiten` and `colorize` kept using the previous diagonal.
+* FIX: setting `L` or `scf` did not drop the covariance or precision matrix given at
+  creation (`CovViaCholesky`, `CovViaPrecisionCholesky`, `CovViaSparseCholesky`,
+  `CovViaSparsePrecisionCholesky`), which was still used by some of the methods.
+* FIX: `CovViaEigenFactorization` returned `nan` and `inf` for null or negative
+  eigenvalues, although singular matrices are documented as supported. Non-positive
+  eigenvalues are now ignored by `whiten`, `colorize`, `solve`, `precision`, `log_pdet`
+  and `rank`.
+* FIX: `CovViaEigenFactorization.solve` returned an array of shape (n, 1) for a vector
+  of shape (n,).
+* FIX: the kernel preconditioner was wrong when several points share the same
+  coordinates (rows assigned to the wrong point), contained `nan` if a local
+  matrix was singular (failures of the factorization were ignored), and
+  raised an `IndexError` for `k=1`.
+* FIX: `sample_mvnormal`, `whiten`, `colorize` and `colorize_adjoint` failed for inputs
+  with more than two dimensions with the sparse representations.
+* FIX: `rmatvec`, `rmatmat` and `.T` raised `NotImplementedError` for `CovKernelAsLinop`
+  and `SparseCholeskyFactor`, and hence `scipy.sparse.linalg.svds` as well.
+* FIX: sparse `obs_op` were rejected by `conditional_simulate` and `conditional_mean`.
+* FIX: `DriftMatrix` failed for an integer `beta`, and `get_values` returned an array
+  of shape (n, 1) instead of (n,) for a scalar `beta`.
+* FIX: `CovViaEnsemble` raises an explicit error for less than two members.
+* FIX: `CovKernelAsLinop` raises an explicit error if `pts` is not two-dimensional.
+* FIX: messages were sent to the root logger, which configured the logging of the
+  host application. The `covmats._covariances` logger is now used.
+* FIX: `load_precision_example_4225x_SCF` did not close its files.
+* FIX: the declared requirements were too low: `scipy>=1.12` is needed (`rtol` argument
+  of the iterative solvers). `setuptools`, `wheel` and `packaging` are not runtime
+  dependencies.
+
+Behaviour changes
+~~~~~~~~~~~~~~~~~
+
+* `CovKernelAsLinop.solve` uses the conjugate gradient instead of the restarted GMRES
+  unless the "local" preconditioner is used. Use `solver="gmres"` to get the previous
+  behaviour.
+* `is_use_preconditioner=True` now builds the Vecchia preconditioner. Use
+  `preconditioner="local"` to get the previous one. The number of neighbors `k` is 30 by
+  default instead of 100 (unchanged for "local"), and no longer needs to be given for
+  less than 100 points.
+
+Performance
+~~~~~~~~~~~
+
+* `CovViaPrecisionCholesky.solve` was in O(n^3) instead of O(n^2).
+* `CovViaSparsePrecisionCholesky.solve` no longer assembles the precision matrix at
+  each call, and `SparseCholeskyFactor` products permute the vector rather than the
+  factor.
+* `CovKernelAsLinopViaFFT` uses embedding sizes adapted to the FFT.
+* Products of `CovKernelAsLinop` and `SparseCholeskyFactor` with several vectors are
+  no longer performed column by column.
+
+
 0.6.0 (2026-11-19)
 ------------------
 

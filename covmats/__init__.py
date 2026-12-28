@@ -36,6 +36,7 @@ Several full-rank representation of covariance matrices.
     CovViaSparseCholesky
     CovViaPrecisionCholesky
     CovViaSparsePrecisionCholesky
+    CovViaSPDE
 
 Low-rank approximations
 ^^^^^^^^^^^^^^^^^^^^^^^
@@ -59,6 +60,7 @@ capabilities (no sampling not statistical calculations).
 
     CovKernelAsLinop
     CovKernelAsLinopViaFFT
+    CovKernelAsLinopViaHMatrix
 
 Matrix compression
 ^^^^^^^^^^^^^^^^^^^
@@ -217,6 +219,7 @@ from covmats._covariances import (
 from covmats._helpers import (
     get_pts_coords_regular_grid,
 )
+from covmats._hmatrix import CovKernelAsLinopViaHMatrix
 from covmats._priors import (
     ConstantDriftMatrix,
     ConstantPriorTerm,
@@ -234,6 +237,7 @@ from covmats._sparse_helpers import (
     get_SPD_sparse_n11_example,
     sparse_cholesky_superlu,
 )
+from covmats._spde import CovViaSPDE
 from covmats.data import (
     load_precision_example_4225x,
     load_precision_example_4225x_SCF,
@@ -246,9 +250,11 @@ __all__ = [
     "CovViaSparseCholesky",
     "CovViaPrecisionCholesky",
     "CovViaSparsePrecisionCholesky",
+    "CovViaSPDE",
     "CovViaEigenFactorization",
     "CovViaEnsemble",
     "CovKernelAsLinopViaFFT",
+    "CovKernelAsLinopViaHMatrix",
     "CovKernelAsLinop",
     "PriorTerm",
     "NullPriorTerm",

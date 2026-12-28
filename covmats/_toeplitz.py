@@ -8,9 +8,10 @@ and PyPCGA:
 https://github.com/jonghyunharrylee/pyPCGA/blob/master/pyPCGA/covariance/toeplitz.py
 """
 
-from typing import Callable, List, Sequence, Union
+from typing import Callable, Sequence, Tuple, Union
 
 import numpy as np
+import scipy as sp
 
 from covmats._types import NDArrayFloat, NDArrayInt
 
@@ -18,7 +19,7 @@ from covmats._types import NDArrayFloat, NDArrayInt
 def create_toepliz_first_row(
     pts: NDArrayFloat,
     kernel: Callable,
-    lenscale: NDArrayFloat,
+    lenscale: Union[float, NDArrayFloat],
 ) -> NDArrayFloat:
     """
     Create the first row of the covariance matrix.
@@ -53,6 +54,19 @@ def create_toepliz_first_row(
     return kernel(scaled_distances)
 
 
+def _embedding_shape(shape: NDArrayInt) -> Tuple[int, ...]:
+    """
+    Return the shape of the circulant embedding.
+
+    Any size >= 2n - 2 is valid along an axis with n cells. The first one with small
+    prime factors only is retained: the cost of the FFT varies by a factor up to ~8
+    between neighboring sizes otherwise (e.g. 998 = 2 x 499 vs. 1000 for n = 500).
+    """
+    return tuple(
+        sp.fft.next_fast_len(max(int(n), 2 * int(n) - 2), real=True) for n in shape
+    )
+
+
 def _circulant_embedding(
     first_row: NDArrayFloat, shape: Union[int, Sequence[int], NDArrayInt]
 ) -> NDArrayFloat:
@@ -64,17 +78,12 @@ def _circulant_embedding(
         raise ValueError("Support 1,2 and 3 dimensions.")
 
     circ = np.reshape(first_row, _shape, order="F")
-
-    mask: List[slice] = [slice(None) for i in range(dim)]
-    for i in range(dim):
-        # remove first and last element on that axis
-        mask[dim - i - 1] = slice(1, -1)
-        # flip the axis and remove first and last element
-        circ = np.concatenate(
-            (circ, np.flip(circ, axis=dim - i - 1)[tuple(mask)]), axis=dim - i - 1
-        )
-        # restore the mask to its initial state
-        mask[dim - i - 1] = slice(None)
+    for axis, (n, m) in enumerate(zip(_shape, _embedding_shape(_shape))):
+        # Lags 0, 1, ..., 2, 1 along the axis. The ones greater than n - 1 are never
+        # involved in the product: any value is suitable.
+        lags = np.arange(m)
+        lags = np.minimum(np.minimum(lags, m - lags), n - 1)
+        circ = np.take(circ, lags, axis=axis)
     return circ
 
 
@@ -99,11 +108,11 @@ def toeplitz_circulant_spectrum(
     Returns
     -------
     NDArrayFloat
-        Complex array (output of ``numpy.fft.rfftn``) with the embedding shape,
+        Complex array (output of ``scipy.fft.rfftn``) with the embedding shape,
         halved on the last axis.
     """
     circ = _circulant_embedding(first_row, shape)
-    return np.fft.rfftn(circ, axes=list(range(circ.ndim)))
+    return sp.fft.rfftn(circ, axes=list(range(circ.ndim)))
 
 
 def toeplitz_product_from_spectrum(
@@ -118,14 +127,13 @@ def toeplitz_product_from_spectrum(
     """
     _shape = np.array([shape], dtype=np.int64).ravel()
     dim: int = _shape.size
-    # Embedding shape: 2n - 2 along each axis (n for n == 1)
-    full_shape = tuple(int(max(n, 2 * n - 2)) for n in _shape)
+    full_shape = _embedding_shape(_shape)
     axes = list(range(dim))
 
     # Zero-padding to the embedding shape is done by the FFT itself (`s`)
     padded = np.reshape(np.asarray(x, dtype=np.float64), _shape, order="F")
-    result = np.fft.irfftn(
-        spectrum * np.fft.rfftn(padded, s=full_shape, axes=axes),
+    result = sp.fft.irfftn(
+        spectrum * sp.fft.rfftn(padded, s=full_shape, axes=axes),
         s=full_shape,
         axes=axes,
     )

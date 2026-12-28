@@ -251,7 +251,7 @@ def test_solve_integer_rhs_is_not_truncated() -> None:
 def test_solve_warns_when_gmres_does_not_converge() -> None:
     cov = _fft_cov((6, 6))
     with pytest.warns(RuntimeWarning, match="GMRES did not converge"):
-        cov.solve(np.ones(36), maxiter=1, rtol=1e-14)
+        cov.solve(np.ones(36), maxiter=1, rtol=1e-14, solver="gmres")
 
 
 def _loop_preconditioner(pts, kernel, k):
@@ -285,7 +285,7 @@ def test_preconditioner_uses_scaled_coordinates() -> None:
     kernel = lambda r: np.exp(-r)  # noqa: E731
     len_scale = np.array([5.0, 2.0])
     cov = covmats.CovKernelAsLinop(
-        pts, kernel, len_scale, k=10, is_use_preconditioner=True
+        pts, kernel, len_scale, k=10, is_use_preconditioner=True, preconditioner="local"
     )
     ref = _build_kernel_preconditioner(pts / len_scale, kernel, k=10)
     if cov._preconditioner is not None:

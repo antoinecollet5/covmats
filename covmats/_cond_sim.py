@@ -11,6 +11,7 @@ from typing import Callable, Optional, Tuple, Union
 
 import numpy as np
 from numpy.random import Generator, RandomState
+from scipy import sparse
 from scipy.linalg import LinAlgError, cho_factor, cho_solve
 from scipy.sparse.linalg import LinearOperator, cg
 
@@ -101,7 +102,11 @@ def _as_linear_operator(
     """Wrap a dense/sparse array-like observation operator as a LinearOperator."""
     if isinstance(obs_op, LinearOperator):
         return obs_op
-    mat = np.asarray(obs_op, dtype=np.float64)
+    mat = (
+        sparse.csr_array(obs_op)
+        if sparse.issparse(obs_op)
+        else np.asarray(obs_op, dtype=np.float64)
+    )
     if mat.ndim != 2 or mat.shape[1] != n:
         raise ValueError(
             f"`obs_op` must be a LinearOperator or a 2D array-like with "
@@ -122,6 +127,11 @@ def _as_covariance(
 ) -> CovarianceMatrix:
     """Wrap a scalar/array of independent variances into a CovViaDiagonal."""
     if isinstance(obs_cov, CovarianceMatrix):
+        if obs_cov.shape != (n_obs, n_obs):
+            raise ValueError(
+                f"`obs_cov` has shape {obs_cov.shape}, expected ({n_obs}, {n_obs}) to "
+                "match `obs_values`!"
+            )
         return obs_cov
     variances = np.broadcast_to(np.asarray(obs_cov, dtype=np.float64), (n_obs,))
     return CovViaDiagonal(variances)

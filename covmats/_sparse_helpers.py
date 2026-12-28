@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Copyright (c) 2026 Antoine COLLET
 
-"""Wrap the sparse cholesky factorization from"""
+"""Provide sparse Cholesky factors and other helpers for sparse matrices."""
 
-from functools import cached_property
-from typing import Literal, Tuple, TypeVar, Union, overload
+from functools import cached_property, wraps
+from typing import Callable, Literal, Tuple, TypeVar, Union, overload
 
 import numpy as np
 import scipy as sp
@@ -17,6 +17,23 @@ T = TypeVar("T", NDArrayFloat, sp.sparse.csc_array)
 _fact_ds = (
     r":math:`\mathbf{LDL}^{\mathrm{T}} = \mathbf{PAP}^{\mathrm{T}}` factorization"
 )
+
+
+def _batched(func: Callable) -> Callable:
+    """
+    Make a transformation of (n,) or (m, n) arrays work on (..., n) arrays.
+
+    Sparse arrays only support products with 1D and 2D dense arrays.
+    """
+
+    @wraps(func)
+    def wrapper(self, x: NDArrayFloat) -> NDArrayFloat:
+        if np.ndim(x) <= 2:
+            return func(self, x)
+        x = np.asarray(x)
+        return func(self, x.reshape(-1, x.shape[-1])).reshape(*x.shape[:-1], -1)
+
+    return wrapper
 
 
 class _PickleSafeLinearOperator(sp.sparse.linalg.LinearOperator):
@@ -446,9 +463,23 @@ class SparseCholeskyFactor(_PickleSafeLinearOperator):
         )
 
     def _matvec(self, x: NDArrayFloat) -> NDArrayFloat:
-        """Return A @ x."""
-        L = self.apply_Pt(self.L)
-        return L @ (self.D @ (L.T @ x))
+        """Return A @ x = P' L D L' P x, with x of shape (n,) or (n, m)."""
+        # Permute the vector, not the factor (which is much more expensive)
+        return self.apply_Pt(
+            self.L @ self._scale_rows(self._d, self.L.T @ self.apply_P(x))
+        )
+
+    def _matmat(self, X: NDArrayFloat) -> NDArrayFloat:
+        """Return A @ X."""
+        return self._matvec(X)
+
+    def _rmatvec(self, x: NDArrayFloat) -> NDArrayFloat:
+        """Return A.T @ x (A is symmetric)."""
+        return self._matvec(x)
+
+    def _rmatmat(self, X: NDArrayFloat) -> NDArrayFloat:
+        """Return A.T @ X (A is symmetric)."""
+        return self._matvec(X)
 
     @property
     def log_pdet(self) -> float:
@@ -546,6 +577,7 @@ class SparseCholeskyFactor(_PickleSafeLinearOperator):
             out[idx] = np.einsum("ij,ij,i->j", Z, Z, self._inv_d)
         return out
 
+    @_batched
     def colorize(self, x: NDArrayFloat) -> NDArrayFloat:
         """
         Perform a colorizing transformation on data.
@@ -610,6 +642,7 @@ class SparseCholeskyFactor(_PickleSafeLinearOperator):
         """
         return self.apply_Pt(self.L @ self.sqrtD @ x.T).T
 
+    @_batched
     def colorize_adjoint(self, y: NDArrayFloat) -> NDArrayFloat:
         r"""
         Perform the adjoint (transpose) of :py:meth:`SparseCholeskyFactor.colorize`.
@@ -659,6 +692,7 @@ class SparseCholeskyFactor(_PickleSafeLinearOperator):
         """
         return (self.sqrtD @ (self.L.T @ self.apply_P(y.T))).T
 
+    @_batched
     def colorize_inv(self, x: NDArrayFloat) -> NDArrayFloat:
         r"""
         Perform a colorizing transformation on data as in
@@ -671,6 +705,7 @@ class SparseCholeskyFactor(_PickleSafeLinearOperator):
             )
         ).T
 
+    @_batched
     def colorize_inv_adjoint(self, y: NDArrayFloat) -> NDArrayFloat:
         r"""
         Perform the adjoint (transpose) of :py:meth:`SparseCholeskyFactor.colorize_inv`.
@@ -725,6 +760,7 @@ class SparseCholeskyFactor(_PickleSafeLinearOperator):
         )
         return (self.sqrtinvD @ z).T
 
+    @_batched
     def whiten(self, x: NDArrayFloat) -> NDArrayFloat:
         """
         Perform a whitening transformation on data.
@@ -796,6 +832,7 @@ class SparseCholeskyFactor(_PickleSafeLinearOperator):
             )
         ).T
 
+    @_batched
     def whiten_inv(self, x: NDArrayFloat) -> NDArrayFloat:
         r"""
         Perform a whitening transformation on data as in

@@ -61,6 +61,7 @@ Once the installation is done, `covmats` is straightforward to use and proposes 
 - `CovViaSparseCholesky <https://covmats.readthedocs.io/en/latest/_autosummary/covmats.CovViaSparseCholesky.html#covmats.CovViaSparseCholesky>`_
 - `CovViaPrecisionCholesky <https://covmats.readthedocs.io/en/latest/_autosummary/covmats.CovViaPrecisionCholesky.html#covmats.CovViaPrecisionCholesky>`_
 - `CovViaSparsePrecisionCholesky <https://covmats.readthedocs.io/en/latest/_autosummary/covmats.CovViaSparsePrecisionCholesky.html#covmats.CovViaSparsePrecisionCholesky>`_
+- `CovViaSPDE <https://covmats.readthedocs.io/en/latest/_autosummary/covmats.CovViaSPDE.html#covmats.CovViaSPDE>`_
 
 It also provides low-rank approximations suitable for large scale problems:
 
@@ -71,6 +72,7 @@ as well as kernel-based, matrix-free linear operators for point-cloud data:
 
 - `CovKernelAsLinop <https://covmats.readthedocs.io/en/latest/_autosummary/covmats.CovKernelAsLinop.html#covmats.CovKernelAsLinop>`_
 - `CovKernelAsLinopViaFFT <https://covmats.readthedocs.io/en/latest/_autosummary/covmats.CovKernelAsLinopViaFFT.html#covmats.CovKernelAsLinopViaFFT>`_
+- `CovKernelAsLinopViaHMatrix <https://covmats.readthedocs.io/en/latest/_autosummary/covmats.CovKernelAsLinopViaHMatrix.html#covmats.CovKernelAsLinopViaHMatrix>`_
 
 and a small hierarchy of prior/drift terms for geostatistical regularization:
 
@@ -196,8 +198,9 @@ Kernel-based linear operators
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 When the covariance is defined analytically through a kernel evaluated on a
-point cloud, `CovKernelAsLinop` (dense evaluation, any point cloud) and
-`CovKernelAsLinopViaFFT` (FFT-based, regular grids only) expose a
+point cloud, `CovKernelAsLinop` (dense evaluation, any point cloud),
+`CovKernelAsLinopViaFFT` (FFT-based, regular grids only) and
+`CovKernelAsLinopViaHMatrix` (hierarchical matrix, any large point cloud) expose a
 `LinearOperator` without requiring the covariance matrix to be assembled
 up front:
 

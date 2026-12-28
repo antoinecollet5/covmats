@@ -74,6 +74,7 @@ def _(mo):
     - [CovViaSparseCholesky](https://covmats.readthedocs.io/en/latest/_autosummary/covmats.CovViaSparseCholesky.html#covmats.CovViaSparseCholesky)
     - [CovViaPrecisionCholesky](https://covmats.readthedocs.io/en/latest/_autosummary/covmats.CovViaPrecisionCholesky.html#covmats.CovViaPrecisionCholesky)
     - [CovViaSparsePrecisionCholesky](https://covmats.readthedocs.io/en/latest/_autosummary/covmats.CovViaSparsePrecisionCholesky.html#covmats.CovViaSparsePrecisionCholesky)
+    - [CovViaSPDE](https://covmats.readthedocs.io/en/latest/_autosummary/covmats.CovViaSPDE.html#covmats.CovViaSPDE)
 
     as well as several low-rank (approximate) representation of covariance matrices:
 
@@ -86,6 +87,7 @@ def _(mo):
 
     - [CovKernelAsLinop](https://covmats.readthedocs.io/en/latest/_autosummary/covmats.CovKernelAsLinop.html#covmats.CovKernelAsLinop)
     - [CovKernelAsLinopViaFFT](https://covmats.readthedocs.io/en/latest/_autosummary/covmats.CovKernelAsLinopViaFFT.html#covmats.CovKernelAsLinopViaFFT)
+    - [CovKernelAsLinopViaHMatrix](https://covmats.readthedocs.io/en/latest/_autosummary/covmats.CovKernelAsLinopViaHMatrix.html#covmats.CovKernelAsLinopViaHMatrix)
 
     It is also possible to obtain low-rank factorization from any
     :py:class:`CovarianceMatrix` and :py:class:`CovKernelAsLinop` using
@@ -566,6 +568,38 @@ def _(A_kernel, cov_fft, np):
     v_fft = np.random.default_rng(0).random(cov_fft.shape[0])
     # Matches the dense, kernel-based representation on the same grid
     np.testing.assert_allclose(cov_fft @ v_fft, A_kernel @ v_fft, atol=1e-6)
+    return
+
+
+@app.cell
+def _(mo):
+    mo.md(r"""
+    ### CovKernelAsLinopViaHMatrix
+
+    When the points are scattered, FFTs are not an option. `CovKernelAsLinopViaHMatrix`
+    stores the matrix as a hierarchical matrix: the interactions between distant groups
+    of points are compressed as low-rank blocks, with a relative error controlled by
+    `tol`. Both the memory and the cost of the products are in
+    $O(N_{pts}\log N_{pts})$.
+    """)
+    return
+
+
+@app.cell
+def _(covmats, exponential_kernel, np):
+    pts_scattered = np.random.default_rng(0).random((2000, 2))
+    cov_hmat = covmats.CovKernelAsLinopViaHMatrix(
+        pts_scattered, exponential_kernel, len_scale=0.3, tol=1e-6
+    )
+    v_hmat = np.random.default_rng(1).random(2000)
+    # Matches the exact matrix
+    np.testing.assert_allclose(
+        cov_hmat @ v_hmat,
+        covmats.CovKernelAsLinop(pts_scattered, exponential_kernel, 0.3) @ v_hmat,
+        rtol=1e-5,
+    )
+    # Memory of the dense matrix / memory of the H-matrix
+    cov_hmat.compression_ratio
     return
 
 

@@ -296,10 +296,7 @@ class DriftMatrix(PriorTerm):
         self.beta: Optional[Union[NDArrayFloat, float]] = beta
 
         if beta is not None:
-            if isinstance(beta, float):
-                shape = (1,)
-            else:
-                shape = np.shape(beta)
+            shape = np.shape(np.atleast_1d(beta))
             if shape[0] != mat.shape[1]:
                 raise ValueError(
                     f"beta has shape {shape} while it should be shape "
@@ -315,8 +312,8 @@ class DriftMatrix(PriorTerm):
         return self.mat.shape[1]
 
     def dot(self, beta: Union[float, NDArrayFloat]) -> NDArrayFloat:
-        """Return the dot product."""
-        return np.dot(self.mat, beta)
+        """Return the dot product, with shape (Ns,) for a scalar or 1D `beta`."""
+        return np.dot(self.mat, np.atleast_1d(beta))
 
     def get_values(self, params: NDArrayFloat) -> NDArrayFloat:
         """
